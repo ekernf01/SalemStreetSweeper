@@ -47,4 +47,5 @@ python SweepStreets.py "files/raw_records/SALEM 1852-1865.pdf"
 - [ ] Verify that page number columns (pdf_pages in street_changes.tsv and page in index_result.txt) are properly formatted with comma separators in final output
 - [ ] Don't print status updates for reading cached pages - only print when doing new OCR
 - [ ] Brainstorm ways to check accuracy or improve usability
+- [ ] Write dependencies in a typical Python format (requirements.txt or pyproject.toml)
 
