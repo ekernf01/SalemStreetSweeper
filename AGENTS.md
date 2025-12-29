@@ -35,6 +35,16 @@ python SweepStreets.py "files/raw_records/SALEM 1852-1865.pdf"
 ## Output
 - **OCR data**: `files/parsed_records/<pdf_name>/streets.tsv`
 - **Street events**: `files/parsed_records/<pdf_name>/street_changes.tsv`
-  - Columns: `street (index) | street (minutes) | event | date | year | notes | quote | original_pages | pdf_pages`
+  - Columns: `street (index) | street (minutes) | event | date | year | original_pages | pdf_pages | notes | quote`
+- **Index outputs**: `files/parsed_records/<pdf_name>/streets_index_ocr/`
+  - `original_scan_of_streets_index.png` - Original scanned image
+  - `index_result.txt` - Structured TSV with street, event, page columns
+  - `refined_index_ocr.txt` - Human-readable formatted entries
+  - `raw_ocr.txt` - Raw OCR text before reprocessing
 - **Working files**: `files/parsed_records/<pdf_name>/work/pages/` (PNG images)
+
+## TODO
+- [ ] Verify that page number columns (pdf_pages in street_changes.tsv and page in index_result.txt) are properly formatted with comma separators in final output
+- [ ] Don't print status updates for reading cached pages - only print when doing new OCR
+- [ ] Brainstorm ways to check accuracy or improve usability
 
