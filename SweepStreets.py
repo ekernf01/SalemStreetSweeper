@@ -13,6 +13,8 @@ import time
 import argparse
 from pathlib import Path
 from pdf2image import convert_from_path
+import re
+from collections import defaultdict
 
 def split_pdf_to_images(pdf_path, output_dir, dpi=300):
     """Convert PDF pages to images (memory-efficient: one page at a time)"""
@@ -44,7 +46,6 @@ def split_pdf_to_images(pdf_path, output_dir, dpi=300):
     
     return num_pages
 
-def find_streets_index(client, image_dir, max_pages=20):
     """Locate the streets index in first N pages"""
     cache_file = Path(image_dir).parent / "index_cache.json"
     
@@ -90,81 +91,109 @@ def find_streets_index(client, image_dir, max_pages=20):
         time.sleep(1)
     return None, []
 
-def build_page_number_index(client, image_dir, num_pages, sample_interval=20):
-    """Build index mapping PDF page numbers to original document page numbers"""
-    cache_file = Path(image_dir).parent / "original_vs_pdf_page_numbers.json"
+def build_page_number_index(client, image_dir, num_pages, output_file):
+    """OCR every page and extract page numbers, dates, and full text"""
+    cache_file = output_file  # Use the file itself as the cache
     
-    # Check if already built
+    # Load existing cache
+    cached_results = {}
     if cache_file.exists():
-        with open(cache_file, 'r') as f:
-            print("   (using cached page number index)")
-            return json.load(f)
+        with open(cache_file, 'r', encoding='utf-8') as f:
+            reader = csv.DictReader(f, delimiter='\t')
+            for row in reader:
+                cached_results[row['pdf_page']] = row
+        print(f"   (loaded {len(cached_results)} cached pages)")
     
-    page_mapping = {}
+    results = []
+    needs_update = False
     
-    for pdf_page in range(1, num_pages + 1, sample_interval):
-        print(f"   Checking page {pdf_page}/{num_pages}...", end=" ")
-        img_path = Path(image_dir) / f"page_{pdf_page:04d}.png"
+    for pdf_page in range(1, num_pages + 1):
+        page_key = str(pdf_page)
         
+        # Check cache first
+        if page_key in cached_results:
+            print(f"   [{pdf_page}/{num_pages}] ✓ (cached)")
+            results.append(cached_results[page_key])
+            continue
+        
+        needs_update = True
+        print(f"   [{pdf_page}/{num_pages}] Processing...", end=" ")
+        img_path = Path(image_dir) / f"page_{pdf_page:04d}.png"
+        print("Opening image ...")
         with open(img_path, 'rb') as f:
             img_data = base64.standard_b64encode(f.read()).decode()
-        
-        response = client.messages.create(
-            model="claude-sonnet-4-20250514",
-            max_tokens=500,
-            messages=[{
-                "role": "user",
-                "content": [
-                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": img_data}},
-                    {"type": "text", "text": """What is the original page number shown on this document page? 
-                    Also extract any date visible (year, month, day if available).
-                    Respond with JSON: {"original_page": number or null, "date": "YYYY-MM-DD" or "YYYY" or null}"""}
-                ]
-            }]
-        )
-        
+        print("Querying claude-sonnet-4-20250514...")
         try:
+            response = client.messages.create(
+                model="claude-sonnet-4-20250514",
+                max_tokens=2000,
+                messages=[{
+                    "role": "user",
+                    "content": [
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": img_data}},
+                        {"type": "text", "text": """Read this document page and extract:
+                        1. Original page number (if visible)
+                        2. Any date (year, month, day if available)
+                        3. Full text content of the page
+                        
+                        Respond with JSON:
+                        {"original_page": number or null, "date": "YYYY-MM-DD" or "YYYY" or null, "text": "full page text"}"""}
+                    ]
+                }]
+            )
+            print("Logging output ...")
+            
             result = response.content[0].text.strip()
             
-            # Debug: print what we got
-            if not result:
-                print(f"error: empty response")
-                page_mapping[str(pdf_page)] = {"original_page": None, "date": None}
-                continue
-            
-            # Try to extract JSON
+            # Extract JSON
             if result.startswith('```'):
                 result = result.split('```')[1].lstrip('json').strip()
             
-            # Look for JSON object anywhere in the response
             json_start = result.find('{')
             json_end = result.rfind('}') + 1
             if json_start != -1 and json_end > json_start:
                 result = result[json_start:json_end]
             
             data = json.loads(result)
-            page_mapping[str(pdf_page)] = {
-                "original_page": data.get("original_page"),
-                "date": data.get("date")
+            
+            record = {
+                'pdf_page': str(pdf_page),
+                'original_page': str(data.get('original_page') or 'unknown'),
+                'date': data.get('date') or 'unknown',
+                'text': data.get('text', '')
             }
-            print(f"original p.{data.get('original_page', '?')}, {data.get('date', 'no date')}")
-        except json.JSONDecodeError as e:
-            print(f"error: JSON parse failed")
-            print(f"        Response was: {response.content[0].text[:100]}")
-            page_mapping[str(pdf_page)] = {"original_page": None, "date": None}
+            
+            results.append(record)
+            
+            # Save incrementally after each page
+            with open(cache_file, 'w', newline='', encoding='utf-8') as f:
+                writer = csv.DictWriter(f, fieldnames=['pdf_page', 'original_page', 'date', 'text'], delimiter='\t')
+                writer.writeheader()
+                writer.writerows(results)
+            
+            print("✓")
+            time.sleep(0.1)
+            
         except Exception as e:
-            print(f"error: {str(e)[:80]}")
-            page_mapping[str(pdf_page)] = {"original_page": None, "date": None}
-        
-        time.sleep(1)
+            print(f"error: {str(e)[:50]}")
+            record = {
+                'pdf_page': str(pdf_page),
+                'original_page': 'unknown',
+                'date': 'unknown',
+                'text': ''
+            }
+            results.append(record)
     
-    # Save the mapping
-    with open(cache_file, 'w') as f:
-        json.dump(page_mapping, f, indent=2)
+    # Final write if no updates were made (just to be sure)
+    if not needs_update and results:
+        with open(cache_file, 'w', newline='', encoding='utf-8') as f:
+            writer = csv.DictWriter(f, fieldnames=['pdf_page', 'original_page', 'date', 'text'], delimiter='\t')
+            writer.writeheader()
+            writer.writerows(results)
     
-    return page_mapping
+    print(f"\n✓ Saved OCR results to {cache_file}")
+    return results
 
-def process_street_page(client, image_path, street_name, expected_event):
     """Extract details from a specific page about a street event"""
     with open(image_path, 'rb') as f:
         img_data = base64.standard_b64encode(f.read()).decode()
@@ -184,7 +213,6 @@ def process_street_page(client, image_path, street_name, expected_event):
     )
     return response.content[0].text.strip()
 
-def process_all_streets(client, image_dir, index_entries, output_tsv):
     """Process all street entries and save to TSV"""
     results = []
     processed_cache = Path(output_tsv).parent / "processed_pages.json"
@@ -247,15 +275,379 @@ def process_all_streets(client, image_dir, index_entries, output_tsv):
     
     return results
 
+def load_ocr_tsv(path):
+    rows = []
+    with open(path, encoding="utf-8") as f:
+        reader = csv.DictReader(f, delimiter="\t")
+        for r in reader:
+            rows.append(r)
+    return rows
+
+def clean_pdf_page_outliers(rows):
+    """
+    Fix obvious original_page OCR mistakes by comparing each row
+    to neighboring rows. Uses weighted average of neighbors.
+    """
+
+    def page_num(row):
+        try:
+            return int(row["original_page"])
+        except Exception:
+            return None
+
+    pages = [page_num(r) for r in rows]
+
+    for i in range(len(rows)):
+        cur = pages[i]
+        if cur is None:
+            continue
+
+        # Get surrounding context (up to 5 pages before/after)
+        neighbors = []
+        for j in range(max(0, i - 5), min(len(pages), i + 6)):
+            if j != i and pages[j] is not None:
+                neighbors.append((j - i, pages[j]))  # (distance, page_num)
+
+        if len(neighbors) < 2:
+            continue
+
+        # Predict what this page should be based on neighbors
+        predictions = []
+        for dist, page in neighbors:
+            predicted = page - dist
+            predictions.append(predicted)
+
+        # Use median prediction
+        median_prediction = sorted(predictions)[len(predictions) // 2]
+
+        # Check if current is an outlier
+        # Try single-digit OCR errors to see if we can fix it
+        corrected = None
+        for offset in [100, -100, 10, -10, 1, -1]:
+            test_page = cur + offset
+            if abs(test_page - median_prediction) <= 2:
+                corrected = test_page
+                break
+
+        # If we found a correction, apply it
+        if corrected and corrected != cur:
+            rows[i]["original_page"] = str(corrected)
+            rows[i]["_page_corrected"] = "true"
+            pages[i] = corrected
+        else:
+            rows[i]["_page_corrected"] = "false"
+
+    return rows
+
+
+def clean_year_outliers(rows):
+    """
+    Fix obvious year OCR mistakes by comparing each row
+    to neighboring rows. Years should be monotonically increasing
+    or staying the same as pages progress.
+    """
+
+    def extract_year(row):
+        date_str = row.get("date", "")
+        if not date_str or date_str == "unknown":
+            return None
+        try:
+            # Handle various date formats: YYYY, YYYY-MM, YYYY-MM-DD
+            year = int(date_str.split("-")[0])
+            # Sanity check: reasonable year range for historical documents
+            if 1800 <= year <= 1950:
+                return year
+        except Exception:
+            pass
+        return None
+
+    years = [extract_year(r) for r in rows]
+
+    for i in range(len(rows)):
+        cur = years[i]
+        if cur is None:
+            continue
+
+        # Get neighboring years (wider window)
+        neighbors = [
+            years[j]
+            for j in range(max(0, i - 10), min(len(years), i + 11))
+            if j != i and years[j] is not None
+        ]
+
+        if not neighbors:
+            continue
+
+        # Use median of neighbors
+        median_neighbor = sorted(neighbors)[len(neighbors) // 2]
+
+        # Check for single-digit OCR errors (e.g., 1967 instead of 1867, 1855 instead of 1865)
+        corrected = None
+        for offset in [100, -100, 10, -10, 1, -1]:
+            test_year = cur + offset
+            if abs(test_year - median_neighbor) <= 3:
+                corrected = test_year
+                break
+
+        if corrected and corrected != cur:
+            # Update the date field
+            old_date = rows[i]["date"]
+            rows[i]["date"] = old_date.replace(str(cur), str(corrected), 1)
+            rows[i]["_year_corrected"] = "true"
+            years[i] = corrected
+        else:
+            rows[i]["_year_corrected"] = "false"
+
+    return rows
+
+
+
+STREET_EVENT_PROMPT = """
+You are reading a historical city council record page.
+
+The index suggests looking for a specific street (provided below), but you should extract ALL street-related events from this page.
+
+For EACH street event mentioned on this page, create an entry with:
+- street: name of the street as spelled in the council records
+- event: one word (created, accepted, extended, widened, renamed) if applicable, else null
+- date: ISO format if possible, else null
+- year: YYYY if inferable, else null
+- quote: A direct quote from this page relevant to this street event (one or a few sentences)
+- notes: Any relevant context about this event or why it may not match the expected street
+
+Return an ARRAY of events, even if only one event is found.
+If NO street events are found on this page, return an empty array: []
+
+Respond ONLY with valid JSON array.
+
+EXPECTED STREET FROM INDEX:
+"""
+
+
+def claude_json(client, prompt, text, max_tokens=2000):
+    response = client.messages.create(
+        model="claude-sonnet-4-20250514",
+        max_tokens=max_tokens,
+        messages=[{
+            "role": "user",
+            "content": f"{prompt}\n\nTEXT:\n{text}"
+        }]
+    )
+    raw = response.content[0].text.strip()
+
+    # Handle code blocks
+    if "```" in raw:
+        raw = raw.split("```")[1].lstrip("json").strip()
+
+    # Find JSON object or array in the text
+    # Look for [ or { as the start of JSON
+    json_start = -1
+    for char in ['{', '[']:
+        pos = raw.find(char)
+        if pos != -1 and (json_start == -1 or pos < json_start):
+            json_start = pos
+
+    if json_start != -1:
+        # Find matching closing bracket
+        if raw[json_start] == '{':
+            json_end = raw.rfind('}') + 1
+        else:
+            json_end = raw.rfind(']') + 1
+
+        if json_end > json_start:
+            raw = raw[json_start:json_end]
+
+    try:
+        s = json.loads(raw)
+    except ValueError as e:
+        print(f"Exception parsing json from the following claude output: {raw[:500]}")
+        s = None
+
+    return s
+
+
+def find_index_page_text(ocr_rows):
+    for r in ocr_rows:
+        if "Streets of the City" in r["text"]:
+            return r
+    return None
+
+
+INDEX_PROMPT = """
+You are reading a streets index from historical city council records.
+
+IMPORTANT CONTEXT:
+- The index is probably in alphabetical order by street name
+- Quote marks (") mean "ditto" - repeat the value from the entry directly above
+- If you're uncertain about a street name (due to handwriting), include multiple entries with different plausible spellings
+
+Extract a clean list of street entries.
+Each entry must include:
+- street (string) - the street name as you read it
+- event (ONE word: created, accepted, extended, widened, renamed)
+- page (original page number or range as written)
+
+If this appears to be only PART of the index and likely continues on another page,
+or if the provided text only contains "Downloaded from City of Salem, Ma",
+set "has_continuation": true.
+
+Respond ONLY with valid JSON:
+{
+  "has_continuation": true/false,
+  "entries": [ ... ]
+}
+
+PRIOR OCR TEXT (may have errors):
+"""
+
+def parse_streets_index(client, ocr_rows, image_dir, output_dir):
+    """Parse streets index using both OCR text and re-processing with vision API"""
+    index_row = find_index_page_text(ocr_rows)
+
+    if not index_row:
+        pdf_page = input("Streets index not found. Enter PDF page number: ").strip()
+        index_row = next(r for r in ocr_rows if r["pdf_page"] == pdf_page)
+
+    # Save the index page image to output folder
+    import shutil
+    index_img_path = Path(image_dir) / f"page_{int(index_row['pdf_page']):04d}.png"
+    output_index_path = Path(output_dir) / "original_scan_of_streets_index.png"
+    if index_img_path.exists():
+        shutil.copy(index_img_path, output_index_path)
+        print(f"✓ Saved index page image to {output_index_path}")
+
+    # Re-OCR the index page with both image and prior text for better accuracy
+    result = reprocess_index_page(client, image_dir, index_row)
+    entries = result["entries"]
+
+    if result.get("has_continuation"):
+        next_page = str(int(index_row["pdf_page"]) + 1)
+        continuation = next(r for r in ocr_rows if r["pdf_page"] == next_page)
+        more = reprocess_index_page(client, image_dir, continuation)
+        entries.extend(more["entries"])
+
+    print(f"✓ Found {len(entries)} street entries from pdf page {index_row['pdf_page']}")
+    print(json.dumps(entries, sort_keys=True, indent=4))
+    print("Raw OCR:\n\n")
+    print(index_row["text"])
+
+    return entries
+
+def reprocess_index_page(client, image_dir, ocr_row):
+    """Re-OCR an index page with both image and prior text"""
+    img_path = Path(image_dir) / f"page_{int(ocr_row['pdf_page']):04d}.png"
+
+    with open(img_path, 'rb') as f:
+        img_data = base64.standard_b64encode(f.read()).decode()
+
+    prompt = INDEX_PROMPT + "\n" + ocr_row["text"]
+
+    response = client.messages.create(
+        model="claude-sonnet-4-20250514",
+        max_tokens=3000,
+        messages=[{
+            "role": "user",
+            "content": [
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": img_data}},
+                {"type": "text", "text": prompt}
+            ]
+        }]
+    )
+
+    raw = response.content[0].text.strip()
+
+    if "```" in raw:
+        raw = raw.split("```")[1].lstrip("json").strip()
+
+    try:
+        result = json.loads(raw)
+    except ValueError as e:
+        print(f"Exception parsing json from index reprocessing: {raw}")
+        result = {"has_continuation": False, "entries": []}
+
+    return result
+
+
+def extract_street_events(client, ocr_rows, index_entries):
+    by_original = defaultdict(list)
+    for r in ocr_rows:
+        by_original[r["original_page"]].append(r)
+
+    results = []
+
+    for entry in index_entries:
+        pages = [p.strip() for p in entry["page"].split(",")]
+        pages = [by_original.get(p, None) for p in pages]
+        pages = [p for p in pages if p is not None]
+        if len(pages)==0:
+            print(f"No pages found for entry {entry}")
+            continue
+        combined_text = "\n\n".join(p[0]["text"] for p in pages)
+        events_array = claude_json(
+            client,
+            STREET_EVENT_PROMPT + f"{entry['street']}",
+            combined_text,
+            max_tokens=2000
+        )
+
+        # Handle case where LLM returns null or invalid data
+        if not events_array or not isinstance(events_array, list):
+            events_array = [{
+                "street": "",
+                "event": "",
+                "quote": None,
+                "notes": "The LLM could not extract events from this page.",
+                "date": None,
+                "year": None
+            }]
+
+        # Create a result entry for each event found
+        for event_data in events_array:
+            results.append({
+                "street (index)": entry["street"],
+                "street (minutes)": event_data.get("street", ""),
+                "event": event_data.get("event", ""),
+                "date": event_data.get("date") or "",
+                "year": event_data.get("year") or "",
+                "notes": event_data.get("notes") or "",
+                "quote": event_data.get("quote") or "",
+                "original_pages": entry["page"],
+                "pdf_pages": ",".join(p[0]["pdf_page"] for p in pages)
+            })
+
+    return results
+
+def write_street_changes(rows, path):
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(
+            f,
+            fieldnames=[
+                "street (index)",
+                "street (minutes)",
+                "event",
+                "date",
+                "year",
+                "notes",
+                "quote", 
+                "original_pages",
+                "pdf_pages"
+            ],
+            delimiter="\t"
+        )
+        writer.writeheader()
+        writer.writerows(rows)
+
+
 def main():
     parser = argparse.ArgumentParser(description="🧹✨ The SALEM STREET SWEEPER 🏛️📜")
     parser.add_argument("pdf_path", help="Path to PDF file")
-    parser.add_argument("-o", "--output", help="Output TSV file (default: files/parsed_records/<pdf_name>/streets.tsv)")
+    parser.add_argument("-o", "--output", help="Output file (default: files/parsed_records/<pdf_name>/council_records.tsv)")
     parser.add_argument("-w", "--work-dir", help="Working directory (default: files/parsed_records/<pdf_name>/work)")
     parser.add_argument("-k", "--api-key", help="Anthropic API key")
     parser.add_argument("--index-pages", type=int, default=20, help="Pages to search for index")
     parser.add_argument("--dpi", type=int, default=300, help="DPI for conversion")
-    parser.add_argument("--dry-run", action="store_true", help="Only find index")
+    parser.add_argument("--dry-run", action="store_true", help="Only OCR, don't process streets")
+    parser.add_argument("--streets", action="store_true", help="Also extract street history (requires OCR first)")
     args = parser.parse_args()
     
     # Setup paths based on PDF filename
@@ -265,7 +657,7 @@ def main():
     default_output_dir = Path("files/parsed_records") / pdf_stem
     default_output_dir.mkdir(parents=True, exist_ok=True)
     
-    output_path = Path(args.output) if args.output else default_output_dir / "streets.tsv"
+    output_path = Path(args.output) if args.output else default_output_dir / "council_records.tsv"
     work_dir = Path(args.work_dir) if args.work_dir else default_output_dir / "work"
     work_dir.mkdir(parents=True, exist_ok=True)
     
@@ -279,27 +671,46 @@ def main():
     print("📸 Converting PDF...")
     num_pages = split_pdf_to_images(args.pdf_path, images_dir, args.dpi)
     
-    # Build page number index
-    print(f"📋 Building page number index...")
-    page_mapping = build_page_number_index(client, images_dir, num_pages)
+    # OCR all pages
+    print(f"📝 OCR-ing all {num_pages} pages...")
+    ocr_results = build_page_number_index(client, images_dir, num_pages, output_path)
     
-    # Find index
-    print(f"🔍 Searching for index...")
-    index_page, index_entries = find_streets_index(client, images_dir, args.index_pages)
-    if not index_page:
-        print("❌ Index not found")
-        return 1
-    print(f"✓ Found {len(index_entries)} entries on page {index_page}")
+    print(f"\n✨ Done! Saved {len(ocr_results)} pages to {output_path}")
     
-    if args.dry_run:
-        return 0
-    
-    # Process streets
-    print(f"🏙️  Processing streets...")
-    results = process_all_streets(client, images_dir, index_entries, output_path)
-    print(f"\n✨ Done! Saved {len(results)} records to {output_path}")
-    
-    return 0
+
+    # Load all the records and look for the index listing changes to specific streets
+    ocr_rows = load_ocr_tsv(output_path)
+
+    # Apply corrections
+    print("🔧 Correcting OCR errors...")
+    ocr_rows = clean_pdf_page_outliers(ocr_rows)
+    ocr_rows = clean_year_outliers(ocr_rows)
+
+    # Save corrected version (including correction flags)
+    corrected_path = output_path.parent / "council_records_corrected.tsv"
+    with open(corrected_path, 'w', newline='', encoding='utf-8') as f:
+        # Get all unique fieldnames from all rows after corrections
+        all_fields = set()
+        for row in ocr_rows:
+            all_fields.update(row.keys())
+        fieldnames = sorted(list(all_fields))  # Sort for consistent ordering
+        writer = csv.DictWriter(f, fieldnames=fieldnames, delimiter='\t')
+        writer.writeheader()
+        writer.writerows(ocr_rows)
+    print(f"✓ Saved corrected OCR to {corrected_path}")
+
+    print("🔍 Parsing streets index...")
+    index_entries = parse_streets_index(client, ocr_rows, images_dir, default_output_dir)
+
+    # Look at the pages referred to in the index and compile a clean list
+    print("🏙️ Extracting street events...")
+    street_events = extract_street_events(client, ocr_rows, index_entries)
+
+    # Save the results
+    street_changes_path = output_path.parent / "street_changes.tsv"
+    write_street_changes(street_events, street_changes_path)
+
+    print(f"✨ Saved street changes to {street_changes_path}")
 
 if __name__ == "__main__":
     exit(main())
