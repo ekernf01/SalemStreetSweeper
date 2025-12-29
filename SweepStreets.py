@@ -285,8 +285,8 @@ def load_ocr_tsv(path):
 
 def clean_pdf_page_outliers(rows):
     """
-    Fix obvious original_page OCR mistakes by comparing each row
-    to neighboring rows. Uses weighted average of neighbors.
+    Fix original_page OCR errors by enforcing consecutive page numbering.
+    Page numbers should follow a sequential pattern with rare skips.
     """
 
     def page_num(row):
@@ -302,38 +302,31 @@ def clean_pdf_page_outliers(rows):
         if cur is None:
             continue
 
-        # Get surrounding context (up to 5 pages before/after)
+        # Get surrounding context
         neighbors = []
         for j in range(max(0, i - 5), min(len(pages), i + 6)):
             if j != i and pages[j] is not None:
-                neighbors.append((j - i, pages[j]))  # (distance, page_num)
+                neighbors.append((j - i, pages[j]))
 
         if len(neighbors) < 2:
             continue
 
         # Predict what this page should be based on neighbors
+        # Each neighbor predicts: predicted_page = neighbor_page - distance
         predictions = []
         for dist, page in neighbors:
             predicted = page - dist
             predictions.append(predicted)
 
-        # Use median prediction
+        # Use median prediction - robust to outliers
         median_prediction = sorted(predictions)[len(predictions) // 2]
 
-        # Check if current is an outlier
-        # Try single-digit OCR errors to see if we can fix it
-        corrected = None
-        for offset in [100, -100, 10, -10, 1, -1]:
-            test_page = cur + offset
-            if abs(test_page - median_prediction) <= 2:
-                corrected = test_page
-                break
-
-        # If we found a correction, apply it
-        if corrected and corrected != cur:
-            rows[i]["original_page"] = str(corrected)
+        # If current page is more than 1 away from prediction, correct it
+        # Page numbers should be consecutive (or skip by 1 occasionally)
+        if abs(cur - median_prediction) > 1:
+            rows[i]["original_page"] = str(median_prediction)
             rows[i]["_page_corrected"] = "true"
-            pages[i] = corrected
+            pages[i] = median_prediction
         else:
             rows[i]["_page_corrected"] = "false"
 
@@ -409,7 +402,7 @@ The index suggests looking for a specific street (provided below), but you shoul
 
 For EACH street event mentioned on this page, create an entry with:
 - street: name of the street as spelled in the council records
-- event: one word (created, accepted, extended, widened, renamed) if applicable, else null
+- event: one word (created, accepted, extended, widened, renamed, or mentioned_incidentally) if applicable, else null
 - date: ISO format if possible, else null
 - year: YYYY if inferable, else null
 - quote: A direct quote from this page relevant to this street event (one or a few sentences)
@@ -478,6 +471,7 @@ You are reading a streets index from historical city council records.
 
 IMPORTANT CONTEXT:
 - The index is probably in alphabetical order by street name
+- The index may be in two-column format - read left column first (top to bottom), then right column (top to bottom)
 - Quote marks (") mean "ditto" - repeat the value from the entry directly above
 - If you're uncertain about a street name (due to handwriting), include multiple entries with different plausible spellings
 
@@ -508,42 +502,69 @@ def parse_streets_index(client, ocr_rows, image_dir, output_dir):
         pdf_page = input("Streets index not found. Enter PDF page number: ").strip()
         index_row = next(r for r in ocr_rows if r["pdf_page"] == pdf_page)
 
-    # Save the index page image to output folder
+    # Create subdirectory for index-related outputs
     import shutil
+    index_output_dir = Path(output_dir) / "streets_index_ocr"
+    index_output_dir.mkdir(exist_ok=True)
+
+    # Save the index page image
     index_img_path = Path(image_dir) / f"page_{int(index_row['pdf_page']):04d}.png"
-    output_index_path = Path(output_dir) / "original_scan_of_streets_index.png"
+    output_index_path = index_output_dir / "original_scan_of_streets_index.png"
     if index_img_path.exists():
         shutil.copy(index_img_path, output_index_path)
-        print(f"✓ Saved index page image to {output_index_path}")
 
     # Re-OCR the index page with both image and prior text for better accuracy
-    result = reprocess_index_page(client, image_dir, index_row)
+    total_pages = len(ocr_rows)
+    result = reprocess_index_page(client, image_dir, index_row, total_pages)
     entries = result["entries"]
 
     if result.get("has_continuation"):
         next_page = str(int(index_row["pdf_page"]) + 1)
         continuation = next(r for r in ocr_rows if r["pdf_page"] == next_page)
-        more = reprocess_index_page(client, image_dir, continuation)
+        more = reprocess_index_page(client, image_dir, continuation, total_pages)
         entries.extend(more["entries"])
 
     print(f"✓ Found {len(entries)} street entries from pdf page {index_row['pdf_page']}")
-    print(json.dumps(entries, sort_keys=True, indent=4))
-    print("Raw OCR:\n\n")
-    print(index_row["text"])
+
+    # Save index result as TSV
+    index_result_path = index_output_dir / "index_result.txt"
+    with open(index_result_path, "w") as f:
+        f.write("street\tevent\tpage\n")
+        for entry in entries:
+            # Normalize page field - replace spaces and other separators with commas
+            page_str = str(entry.get('page', ''))
+            # Replace common separators with commas, then clean up multiple commas
+            page_str = page_str.replace(' ', ',').replace(';', ',').replace(',,', ',')
+            f.write(f"{entry.get('street', '')}\t{entry.get('event', '')}\t{page_str}\n")
+
+    # Save refined index OCR as text (formatted entries)
+    refined_ocr_path = index_output_dir / "refined_index_ocr.txt"
+    with open(refined_ocr_path, "w") as f:
+        for entry in entries:
+            page_str = str(entry.get('page', ''))
+            page_str = page_str.replace(' ', ',').replace(';', ',').replace(',,', ',')
+            f.write(f"{entry.get('street', '')} - {entry.get('event', '')} - page {page_str}\n")
+
+    # Save raw OCR to file
+    raw_ocr_path = index_output_dir / "raw_ocr.txt"
+    with open(raw_ocr_path, "w") as f:
+        f.write(index_row["text"])
+
+    print(f"✓ Saved index outputs to {index_output_dir}/")
 
     return entries
 
-def reprocess_index_page(client, image_dir, ocr_row):
+def reprocess_index_page(client, image_dir, ocr_row, total_pages):
     """Re-OCR an index page with both image and prior text"""
     img_path = Path(image_dir) / f"page_{int(ocr_row['pdf_page']):04d}.png"
 
     with open(img_path, 'rb') as f:
         img_data = base64.standard_b64encode(f.read()).decode()
 
-    prompt = INDEX_PROMPT + "\n" + ocr_row["text"]
+    prompt = INDEX_PROMPT + f"\n\nNote: This document has {total_pages} total pages.\n\n" + ocr_row["text"]
 
     response = client.messages.create(
-        model="claude-sonnet-4-20250514",
+        model="claude-opus-4-5-20251101",
         max_tokens=3000,
         messages=[{
             "role": "user",
@@ -612,7 +633,7 @@ def extract_street_events(client, ocr_rows, index_entries):
                 "notes": event_data.get("notes") or "",
                 "quote": event_data.get("quote") or "",
                 "original_pages": entry["page"],
-                "pdf_pages": ",".join(p[0]["pdf_page"] for p in pages)
+                "pdf_pages": ",".join(str(p[0]["pdf_page"]) for p in pages)
             })
 
     return results
@@ -627,10 +648,10 @@ def write_street_changes(rows, path):
                 "event",
                 "date",
                 "year",
-                "notes",
-                "quote", 
                 "original_pages",
-                "pdf_pages"
+                "pdf_pages",
+                "notes",
+                "quote"
             ],
             delimiter="\t"
         )
